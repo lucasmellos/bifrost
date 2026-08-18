@@ -105,6 +105,12 @@ type ClientConfig struct {
 	ConfigHash                            string                                `json:"-"`                                           // Config hash for reconciliation (not serialized)
 	DumpErrorsInConsoleLogs               bool                                  `json:"dump_errors_in_console_logs"`                 // Dump error details in console logs
 	WebhookConfig                         *tables.WebhookConfig                 `json:"webhook_config,omitempty"`                    // Global webhook delivery settings; nil means all defaults
+	// ObservabilityFlushIntervalSeconds is config.json/helm-derived only: it is NOT persisted to
+	// the DB (no config_client column) and NOT part of GenerateClientConfigHash. loadClientConfig
+	// re-applies the file value onto the resolved config on every boot, so it takes effect under
+	// any source_of_truth without round-tripping through the store. How often each observability
+	// connector flushes its trace buffer regardless of fill level (default 10).
+	ObservabilityFlushIntervalSeconds int `json:"observability_flush_interval_seconds,omitempty"`
 }
 
 // IsMCPOAuthDiscoveryEnabled reports whether the well-known OAuth discovery

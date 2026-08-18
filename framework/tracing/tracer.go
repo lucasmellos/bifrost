@@ -9,33 +9,221 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/streaming"
 )
 
 const (
-	// maxConcurrentInjectsPerPlugin bounds how many traces may sit inside a single
-	// observability connector's Inject at once. A connector pointed at a wrong or
-	// black-holed endpoint blocks on network I/O while pinning a full trace snapshot;
-	// uncapped that is one goroutine and one snapshot per request, whose heap and
-	// scheduler pressure starves the rest of the process — notably the logging
-	// plugin's single DB batch writer, whose queue then drops rows silently.
-	// Each connector gets its own budget so a stalled one cannot crowd out a healthy one.
-	maxConcurrentInjectsPerPlugin = 1024
+	// DefaultObservabilityBatchSize is how many completed traces a connector accumulates
+	// before it flushes early, without waiting for the interval tick. Keeps a busy connector
+	// from letting the batch grow unbounded between ticks.
+	DefaultObservabilityBatchSize = 1000
 
-	// flushStopTimeout bounds how long Stop waits for in-flight trace exports, so a
-	// hung collector cannot block shutdown or a config reload.
+	// DefaultObservabilityMaxBatchBytes bounds the estimated in-memory size of a connector's
+	// buffer: the batch flushes early once its traces add up to roughly this many bytes, even
+	// if the count is still under DefaultObservabilityBatchSize. This is the memory guard — a
+	// handful of very large traces (heavy message content) trips it long before the count cap
+	// would. The size is a cheap estimate (see estimateTraceSize), not exact. We reuse the
+	// logging writer's byte budget so both batching subsystems share one ceiling.
+	DefaultObservabilityMaxBatchBytes = logstore.DefaultWriterMaxBatchBytes
+
+	// DefaultObservabilityFlushInterval is how often a connector flushes whatever it has
+	// accumulated, so low-traffic traces don't sit in the buffer indefinitely.
+	DefaultObservabilityFlushInterval = 10 * time.Second
+
+	// MaxObservabilityFlushIntervalSeconds bounds a configured flush interval. It caps the
+	// seconds→duration conversion (no int64 overflow) and stays well under the logging plugin's
+	// 15-minute pending-entry TTL, so a slow flush can't hold a trace long enough for the
+	// logging connector to lose its pending row.
+	MaxObservabilityFlushIntervalSeconds = 600
+
+	// flushStopTimeout bounds how long Stop waits for in-flight flushes, so a hung
+	// connector cannot block shutdown or a config reload.
 	flushStopTimeout = 10 * time.Second
 )
 
-// obsPluginSlot pairs an observability plugin with its own concurrency budget and
-// drop counter. Isolating the budget per connector is what keeps a misconfigured
-// exporter from consuming the capacity that healthy connectors need.
+// obsPluginSlot gives one observability plugin its own batch buffer and a timer goroutine
+// that flushes it. Traces accumulate in the buffer; a flush hands the whole batch to a new
+// goroutine (so it never blocks accumulation) which delivers each trace via Inject. Nothing
+// is dropped — producers always append. Each connector has its own buffer so a slow one
+// can't hold up the others.
 type obsPluginSlot struct {
-	plugin  schemas.ObservabilityPlugin
-	name    string
-	sem     chan struct{}
-	dropped atomic.Int64
+	plugin schemas.ObservabilityPlugin
+	name   string
+
+	batchSize     int
+	maxBatchBytes int
+	flushInterval time.Duration
+
+	mu         sync.Mutex       // guards batch, batchBytes and closed
+	batch      []*schemas.Trace // accumulating buffer; swapped out on flush
+	batchBytes int              // estimated in-memory size of batch; reset when the buffer is swapped
+	closed     bool             // set once the timer goroutine is stopping; late appends flush immediately
+
+	stop    chan struct{}  // closed to tell the timer goroutine to do a final flush and exit
+	stopped sync.Once      // so stop is only closed once (reload and Stop can race)
+	wg      sync.WaitGroup // timer goroutine + in-flight flush goroutines, for a bounded drain
+
+	dropped atomic.Int64 // retained for ObservabilityDropCounts; stays 0 in this design
+}
+
+// start launches the timer goroutine that flushes the buffer every flushInterval.
+func (s *obsPluginSlot) start(logger schemas.Logger) {
+	s.wg.Add(1)
+	go s.run(logger)
+}
+
+// run flushes on every tick and once more on stop, so buffered traces are delivered even
+// when traffic is too light to ever fill a batch.
+func (s *obsPluginSlot) run(logger schemas.Logger) {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.flushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			s.flush(s.take(), logger)
+		case <-s.stop:
+			s.flush(s.take(), logger) // final flush of whatever is left
+			return
+		}
+	}
+}
+
+// enqueue appends a trace and flushes early once the buffer reaches either the count cap
+// (batchSize) or the estimated-size cap (maxBatchBytes), whichever comes first — so a busy
+// connector, or a few very large traces, don't sit growing until the next tick. Whichever
+// of count / size / interval hits first wins.
+//
+// After the slot is closed (signalStop), the timer goroutine has already done its final
+// flush, so a trace appended to the buffer would never be delivered. Such late arrivals —
+// producers still holding a retired slot during a config reload — are flushed on their own
+// instead, so no trace is lost. closed is set under mu before stop is closed, and the final
+// take() runs only after stop is closed, so a trace either lands in the buffer the final
+// flush drains or takes this path; it can never fall between the two.
+func (s *obsPluginSlot) enqueue(trace *schemas.Trace, logger schemas.Logger) {
+	// Estimate outside the lock — the walk is the only non-trivial work here.
+	size := estimateTraceSize(trace)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.flush([]*schemas.Trace{trace}, logger)
+		return
+	}
+	s.batch = append(s.batch, trace)
+	s.batchBytes += size
+	if len(s.batch) < s.batchSize && s.batchBytes < s.maxBatchBytes {
+		s.mu.Unlock()
+		return
+	}
+	batch := s.batch
+	s.batch = nil
+	s.batchBytes = 0
+	s.mu.Unlock()
+	s.flush(batch, logger)
+}
+
+// estimateTraceSize returns a cheap, approximate in-memory byte size of a trace, used only
+// to decide when a buffer has grown large enough to flush. It sums the variable-length
+// content — span names, status messages, and attribute keys/values (where the heavy message
+// payloads live) — plus a flat per-span/per-event overhead. It deliberately ignores Go's
+// real allocation overhead and exact encoding: the goal is a stable relative signal for the
+// size trigger, not an accurate byte count. Safe without the span lock because it runs on the
+// export snapshot, which no other goroutine mutates.
+func estimateTraceSize(t *schemas.Trace) int {
+	if t == nil {
+		return 0
+	}
+	size := 256 // flat per-trace overhead: ids, timestamps, headers map
+	for _, span := range t.Spans {
+		if span == nil {
+			continue
+		}
+		size += 128 + len(span.Name) + len(span.StatusMsg)
+		for k, v := range span.Attributes {
+			size += len(k) + estimateAttrSize(v)
+		}
+		size += len(span.Events) * 64
+	}
+	return size
+}
+
+// estimateAttrSize approximates the byte size of a span-attribute value. It measures the
+// common heavy cases (strings and string slices — where message content lives) exactly and
+// falls back to a small constant for scalars and anything else, keeping the walk cheap.
+func estimateAttrSize(v any) int {
+	switch x := v.(type) {
+	case string:
+		return len(x)
+	case []string:
+		n := 0
+		for _, s := range x {
+			n += len(s)
+		}
+		return n
+	case []any:
+		n := 0
+		for _, e := range x {
+			n += estimateAttrSize(e)
+		}
+		return n
+	case nil:
+		return 0
+	default:
+		return 16 // numbers, bools, small structs
+	}
+}
+
+// take atomically swaps the current buffer out for a fresh one and returns it.
+func (s *obsPluginSlot) take() []*schemas.Trace {
+	s.mu.Lock()
+	batch := s.batch
+	s.batch = nil
+	s.batchBytes = 0
+	s.mu.Unlock()
+	return batch
+}
+
+// flush delivers a batch on its own goroutine so accumulation never blocks on a slow
+// connector. Empty batches are a no-op.
+func (s *obsPluginSlot) flush(batch []*schemas.Trace, logger schemas.Logger) {
+	if len(batch) == 0 {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for _, trace := range batch {
+			s.inject(trace, logger)
+		}
+	}()
+}
+
+// inject hands one trace to the plugin, recovering from panics so a bad backend can't take
+// down the flush goroutine.
+func (s *obsPluginSlot) inject(trace *schemas.Trace, logger schemas.Logger) {
+	defer func() {
+		if r := recover(); r != nil && logger != nil {
+			logger.Error("observability plugin %s panicked during trace injection: %v", s.name, r)
+		}
+	}()
+	if err := s.plugin.Inject(context.Background(), trace); err != nil && logger != nil {
+		logger.Warn("observability plugin %s failed to inject trace: %v", s.name, err)
+	}
+}
+
+// signalStop tells the timer goroutine to do its final flush and exit. Safe to call twice.
+// closed is set before stop is closed so a concurrent enqueue either lands in the buffer the
+// final flush will drain, or observes closed and flushes on its own — never lost.
+func (s *obsPluginSlot) signalStop() {
+	s.stopped.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		close(s.stop)
+	})
 }
 
 // Tracer implements schemas.Tracer using TraceStore.
@@ -50,6 +238,13 @@ type Tracer struct {
 	obsPlugins        atomic.Pointer[[]*obsPluginSlot]
 	cachedHdrPatterns atomic.Pointer[[]string]
 	flushWG           sync.WaitGroup
+
+	// batchSize, maxBatchBytes, and flushInterval size each connector's buffer, read when the
+	// plugin slots are built. They default to the DefaultObservability* values; tests override
+	// them before SetObservabilityPlugins.
+	batchSize     int
+	maxBatchBytes int
+	flushInterval time.Duration
 }
 
 // NewTracer creates a new Tracer wrapping the given TraceStore.
@@ -62,6 +257,27 @@ func NewTracer(store *TraceStore, pricingManager *modelcatalog.ModelCatalog, log
 		pricingManager: pricingManager,
 		logger:         logger,
 		obsPlugins:     atomic.Pointer[[]*obsPluginSlot]{},
+		batchSize:      DefaultObservabilityBatchSize,
+		maxBatchBytes:  DefaultObservabilityMaxBatchBytes,
+		flushInterval:  DefaultObservabilityFlushInterval,
+	}
+}
+
+// SetObservabilityFlushIntervalSeconds sets how often each connector flushes its buffer,
+// from a config-supplied seconds value. Non-positive falls back to the default; values above
+// MaxObservabilityFlushIntervalSeconds are clamped to it (which also avoids overflow in the
+// seconds→duration conversion). Call before SetObservabilityPlugins for it to take effect.
+func (t *Tracer) SetObservabilityFlushIntervalSeconds(seconds int) {
+	if t == nil {
+		return
+	}
+	switch {
+	case seconds <= 0:
+		t.flushInterval = DefaultObservabilityFlushInterval
+	case seconds > MaxObservabilityFlushIntervalSeconds:
+		t.flushInterval = MaxObservabilityFlushIntervalSeconds * time.Second
+	default:
+		t.flushInterval = time.Duration(seconds) * time.Second
 	}
 }
 
@@ -72,9 +288,21 @@ func (t *Tracer) SetObservabilityPlugins(obsPlugins []schemas.ObservabilityPlugi
 	if t == nil {
 		return
 	}
-	// Build one slot per distinct plugin, each with its own concurrency budget.
+	// Build one slot per distinct plugin, each with its own buffer and timer goroutine.
 	// Deduplication by name happens here rather than on every flush, so the hot
 	// path does not rebuild a map per trace.
+	batchSize := t.batchSize
+	if batchSize <= 0 {
+		batchSize = DefaultObservabilityBatchSize
+	}
+	maxBatchBytes := t.maxBatchBytes
+	if maxBatchBytes <= 0 {
+		maxBatchBytes = DefaultObservabilityMaxBatchBytes
+	}
+	flushInterval := t.flushInterval
+	if flushInterval <= 0 {
+		flushInterval = DefaultObservabilityFlushInterval
+	}
 	slots := make([]*obsPluginSlot, 0, len(obsPlugins))
 	seenPlugins := make(map[string]struct{}, len(obsPlugins))
 	for _, plugin := range obsPlugins {
@@ -86,13 +314,27 @@ func (t *Tracer) SetObservabilityPlugins(obsPlugins []schemas.ObservabilityPlugi
 			continue
 		}
 		seenPlugins[name] = struct{}{}
-		slots = append(slots, &obsPluginSlot{
-			plugin: plugin,
-			name:   name,
-			sem:    make(chan struct{}, maxConcurrentInjectsPerPlugin),
-		})
+		slot := &obsPluginSlot{
+			plugin:        plugin,
+			name:          name,
+			batchSize:     batchSize,
+			maxBatchBytes: maxBatchBytes,
+			flushInterval: flushInterval,
+			stop:          make(chan struct{}),
+		}
+		slot.start(t.logger)
+		slots = append(slots, slot)
 	}
+
+	// Swap in the new slots, then tell the old ones to do a final flush and wind down. They
+	// drain in the background — no need to block the reload on them.
+	old := t.obsPlugins.Load()
 	t.obsPlugins.Store(&slots)
+	if old != nil {
+		for _, slot := range *old {
+			slot.signalStop()
+		}
+	}
 
 	seen := make(map[string]struct{})
 	var patterns []string
@@ -747,15 +989,50 @@ func (t *Tracer) AttachPluginLogs(traceID string, logs []schemas.PluginLogEntry)
 // Stop stops the tracer and releases its resources.
 // This stops the internal TraceStore's cleanup goroutine.
 func (t *Tracer) Stop() {
-	// Bounded wait: a connector blocked on an unreachable collector would otherwise
-	// hold up shutdown and config reload indefinitely (gRPC exports carry no deadline
-	// of their own).
+	// Let in-flight producers finish appending (fast — no network), then drain the connector
+	// buffers via a final flush. Both phases share a single flushStopTimeout budget — the drain
+	// gets whatever the (usually near-instant) producer wait didn't use — so a connector stuck on
+	// an unreachable collector can't push total shutdown past one timeout (gRPC exports carry no
+	// deadline of their own).
+	deadline := time.Now().Add(flushStopTimeout)
 	t.waitForFlushes(flushStopTimeout)
+	t.drainObsPlugins(time.Until(deadline))
 	if t.store != nil {
 		t.store.Stop()
 	}
 	if t.accumulator != nil {
 		t.accumulator.Cleanup()
+	}
+}
+
+// drainObsPlugins tells every connector to do a final flush and waits up to timeout for its
+// timer and flush goroutines to finish. Anything still in flight when the budget runs out is
+// abandoned — best-effort telemetry must never block shutdown. A non-positive timeout (the
+// shared budget already spent by an earlier phase) means don't wait: signal and move on.
+func (t *Tracer) drainObsPlugins(timeout time.Duration) {
+	if timeout < 0 {
+		timeout = 0
+	}
+	loaded := t.obsPlugins.Load()
+	if loaded == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		for _, slot := range *loaded {
+			slot.signalStop()
+		}
+		for _, slot := range *loaded {
+			slot.wg.Wait()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		if t.logger != nil {
+			t.logger.Warn("timed out after %s draining observability plugin buffers; continuing shutdown", timeout)
+		}
 	}
 }
 
@@ -818,52 +1095,20 @@ func (t *Tracer) CompleteAndFlushTrace(traceID string) {
 			slots = *loaded
 		}
 
-		// Fan out rather than iterate: every connector receives the trace on its own
-		// goroutine, so a connector doing blocking network I/O can never delay another.
-		// This used to be a sequential loop, where only the builtin plugin ordering
-		// (logging before otel) kept a stalled exporter from sitting in front of the
-		// logging plugin's DB enqueue — accidental protection that any custom or
-		// reordered connector would have removed.
-		var wg sync.WaitGroup
+		// Append the snapshot to each connector's buffer and return. The snapshot is detached
+		// from the pooled trace, so it's safe to hold in the buffers after this goroutine
+		// releases the pooled object below, and safe for all connectors to share one copy
+		// (they only read it). enqueue never blocks: it appends and, at most, hands a full
+		// batch off to a new flush goroutine.
 		for _, slot := range slots {
-			// Non-blocking acquire. A saturated connector is skipped and counted; parking
-			// yet another goroutine on it is exactly the failure this cap exists to stop.
-			select {
-			case slot.sem <- struct{}{}:
-			default:
-				// Throttled: at saturation this fires once per request, which would make
-				// the logging itself a second source of load.
-				if n := slot.dropped.Add(1); (n == 1 || n%1000 == 0) && t.logger != nil {
-					t.logger.Warn("observability plugin %s saturated at %d concurrent injects, skipped trace %s (%d skipped so far)",
-						slot.name, maxConcurrentInjectsPerPlugin, exportTrace.TraceID, n)
-				}
-				continue
-			}
-			wg.Add(1)
-			go func(slot *obsPluginSlot) {
-				defer wg.Done()
-				defer func() { <-slot.sem }()
-				// Isolate each plugin callback — one bad observability backend should
-				// not crash the server or prevent other plugins from receiving the trace.
-				defer func() {
-					if r := recover(); r != nil && t.logger != nil {
-						t.logger.Error("observability plugin %s panicked during trace injection: %v", slot.name, r)
-					}
-				}()
-				if err := slot.plugin.Inject(context.Background(), exportTrace); err != nil && t.logger != nil {
-					t.logger.Warn("observability plugin %s failed to inject trace: %v", slot.name, err)
-				}
-			}(slot)
+			slot.enqueue(exportTrace, t.logger)
 		}
-		// Join before the deferred ReleaseTrace runs: connectors read exportTrace, and
-		// the pooled trace it was snapshotted from must not be recycled underneath them.
-		wg.Wait()
 	})
 }
 
 // ObservabilityDropCounts returns, per observability plugin name, how many traces were
-// skipped because that plugin was already at its concurrency cap. A non-zero and rising
-// count means the connector's backend is unreachable or too slow to keep up.
+// dropped before delivery. Retained for API compatibility; this delivery path buffers rather
+// than drops, so counts stay at zero.
 func (t *Tracer) ObservabilityDropCounts() map[string]int64 {
 	if t == nil {
 		return nil
